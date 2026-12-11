@@ -219,6 +219,10 @@ button.block{width:100%;padding:13px;font-size:15px}
 <script>
 const BROKER = "wss://broker.hivemq.com:8884/mqtt";
 const TOPIC_PREFIX = "mchat-room/v1";
+const SB_URL = "https://adgoqwlvvavtdnezzwpy.supabase.co";
+const SB_KEY = "sb_publishable_pqlbcR7Gq-Mxlg3wd7MZFg_ycfBQMAX";
+const SB_HEAD = { "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY, "Content-Type": "application/json" };
+const DB_LIMIT = 120;
 const LS_USERS = "chat_users_v1";
 const LS_HISTORY = "chat_history_v1";
 const LS_SESSION = "chat_session_v1";
@@ -230,6 +234,8 @@ const messages = $("messages");
 let client = null;
 let session = null;
 let currentRoom = "public";
+const renderedIds = new Set();
+let hasEntered = false;
 
 function readJSON(key, fallback){
   try { return JSON.parse(localStorage.getItem(key)) || fallback; }
@@ -258,6 +264,49 @@ function saveMessage(room, data){
   writeJSON(LS_HISTORY, all);
 }
 
+function rowToMsg(row){
+  const isImg = row.kind === "image";
+  return {
+    id: "db-" + row.id,
+    account: row.uid || "",
+    nick: row.name || "匿名",
+    avatar: row.avatar || "",
+    type: isImg ? "image" : "text",
+    text: isImg ? "" : (row.body || ""),
+    image: isImg ? row.body : "",
+    ts: Number(row.ts) || 0
+  };
+}
+
+async function dbLoad(room){
+  const url = SB_URL + "/rest/v1/messages?room=eq." + encodeURIComponent(room) +
+    "&select=id,uid,name,avatar,kind,body,ts&order=ts.asc&limit=" + DB_LIMIT;
+  const r = await fetch(url, { headers: SB_HEAD });
+  if (!r.ok) throw new Error("db " + r.status);
+  const rows = await r.json();
+  return rows.map(rowToMsg);
+}
+
+async function dbSave(msg){
+  const body = {
+    room: msg.room,
+    uid: msg.account || "",
+    name: msg.nick || "匿名",
+    avatar: msg.avatar || null,
+    kind: msg.type === "image" ? "image" : "text",
+    body: msg.type === "image" ? msg.image : msg.text,
+    ts: msg.ts
+  };
+  const r = await fetch(SB_URL + "/rest/v1/messages", {
+    method: "POST",
+    headers: Object.assign({ "Prefer": "return=representation" }, SB_HEAD),
+    body: JSON.stringify(body)
+  });
+  if (!r.ok) throw new Error("db " + r.status);
+  const rows = await r.json();
+  return rows && rows[0] ? rows[0].id : null;
+}
+
 function addSys(text){
   const el = document.createElement("div");
   el.className = "sys";
@@ -272,6 +321,10 @@ function bubbleContent(data){
   return esc(data.text || "");
 }
 function addMessage(data){
+  if (data.id){
+    if (renderedIds.has(data.id)) return;
+    renderedIds.add(data.id);
+  }
   const isMe = session && data.account === session.account;
   const el = document.createElement("div");
   el.className = "msg" + (isMe ? " me" : "");
@@ -313,10 +366,12 @@ function connect(){
   client.on("connect", () => {
     setStatus("on");
     client.subscribe(topic(currentRoom), { qos: 0 });
+    if (hasEntered) renderHistory();
   });
   client.on("message", (t, payload) => {
     let data;
     try { data = JSON.parse(payload.toString()); } catch(e){ return; }
+    if (t !== topic(currentRoom)) return;
     addMessage(data);
     saveMessage(currentRoom, data);
   });
@@ -324,11 +379,16 @@ function connect(){
   client.on("error", err => { setStatus("off"); if (err && err.message) addSys("连接错误：" + err.message); });
 }
 
-function renderHistory(){
+async function renderHistory(){
   messages.innerHTML = "";
-  const hist = loadHistory(currentRoom);
-  if (hist.length === 0){ addSys("暂无历史消息，来发第一条吧"); return; }
-  hist.forEach(addMessage);
+  renderedIds.clear();
+  let list = [];
+  let cloudOk = true;
+  try { list = await dbLoad(currentRoom); }
+  catch(e){ cloudOk = false; list = loadHistory(currentRoom); }
+  if (!cloudOk) addSys("云端历史暂时拉不到，先显示本机缓存");
+  if (!list.length){ addSys("暂无历史消息，来发第一条吧"); return; }
+  list.forEach(addMessage);
 }
 
 function switchRoom(room){
@@ -343,14 +403,15 @@ function switchRoom(room){
   closeDrawer();
 }
 
-function send(text){
+async function send(text){
   if (!text.trim()) return;
-  if (!client || !client.connected){ addSys("连接尚未建立，稍后再试"); return; }
   const id = Math.random().toString(16).slice(2, 12) + Date.now().toString(16);
-  const payload = { id, account: session.account, nick: session.nick, avatar: session.avatar, room: currentRoom, text: text.trim(), ts: Date.now() };
-  client.publish(topic(currentRoom), JSON.stringify(payload), { qos: 0 });
+  const payload = { id, account: session.account, nick: session.nick, avatar: session.avatar, room: currentRoom, type: "text", text: text.trim(), ts: Date.now() };
   addMessage(payload);
   saveMessage(currentRoom, payload);
+  try { await dbSave(payload); }
+  catch(e){ addSys("这条消息没能存到云端，重新联网后可能丢失"); }
+  if (client && client.connected) client.publish(topic(currentRoom), JSON.stringify(payload), { qos: 0 });
 }
 
 function compressImageFile(file){
@@ -380,19 +441,21 @@ function compressImageFile(file){
   });
 }
 
-function sendImage(dataUrl){
-  if (!client || !client.connected){ addSys("连接尚未建立，稍后再试"); return; }
+async function sendImage(dataUrl){
   const id = Math.random().toString(16).slice(2, 12) + Date.now().toString(16);
   const payload = { id, account: session.account, nick: session.nick, avatar: session.avatar, room: currentRoom, type: "image", image: dataUrl, text: "", ts: Date.now() };
-  client.publish(topic(currentRoom), JSON.stringify(payload), { qos: 0 });
   addMessage(payload);
   saveMessage(currentRoom, payload);
+  try { await dbSave(payload); }
+  catch(e){ addSys("这张照片没能存到云端，别人重开可能看不到"); }
+  if (client && client.connected) client.publish(topic(currentRoom), JSON.stringify(payload), { qos: 0 });
 }
 
 function enterMain(){
   $("authScreen").style.display = "none";
   $("mainWrap").style.display = "flex";
   $("roomLabel").textContent = "房间：" + currentRoom;
+  hasEntered = true;
   renderHistory();
   connect();
 }
