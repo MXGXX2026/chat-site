@@ -215,10 +215,8 @@ button.block{width:100%;padding:13px;font-size:15px}
   </div>
 </div>
 
-<script src="https://fastly.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script>
-const BROKER = "wss://broker.hivemq.com:8884/mqtt";
-const TOPIC_PREFIX = "mchat-room/v1";
 const SB_URL = "https://adgoqwlvvavtdnezzwpy.supabase.co";
 const SB_KEY = "sb_publishable_pqlbcR7Gq-Mxlg3wd7MZFg_ycfBQMAX";
 const SB_HEAD = { "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY, "Content-Type": "application/json" };
@@ -231,7 +229,8 @@ const MAX_IMG_BYTES = 220 * 1024;
 
 const $ = id => document.getElementById(id);
 const messages = $("messages");
-let client = null;
+let sb = null;
+let channel = null;
 let session = null;
 let currentRoom = "public";
 const renderedIds = new Set();
@@ -252,7 +251,6 @@ function avatarColor(name){
   const hues = [210, 260, 160, 20, 330, 190, 130, 30];
   return `hsl(${hues[h % hues.length]} 65% 55%)`;
 }
-function topic(room){ return `${TOPIC_PREFIX}/${encodeURIComponent(room)}`; }
 
 function loadHistory(room){ return readJSON(LS_HISTORY, {})[room] || []; }
 function saveMessage(room, data){
@@ -358,25 +356,27 @@ function setStatus(state){
 
 function connect(){
   setStatus("");
-  if (typeof mqtt === "undefined"){ addSys("聊天组件加载失败，请刷新"); setStatus("off"); return; }
-  client = mqtt.connect(BROKER, {
-    clientId: "u" + Math.random().toString(16).slice(2, 10),
-    clean: true, reconnectPeriod: 3000, connectTimeout: 8000
-  });
-  client.on("connect", () => {
-    setStatus("on");
-    client.subscribe(topic(currentRoom), { qos: 0 });
-    if (hasEntered) renderHistory();
-  });
-  client.on("message", (t, payload) => {
-    let data;
-    try { data = JSON.parse(payload.toString()); } catch(e){ return; }
-    if (t !== topic(currentRoom)) return;
-    addMessage(data);
-    saveMessage(currentRoom, data);
-  });
-  client.on("close", () => setStatus("off"));
-  client.on("error", err => { setStatus("off"); if (err && err.message) addSys("连接错误：" + err.message); });
+  if (typeof supabase === "undefined"){ addSys("聊天组件加载失败，请刷新"); setStatus("off"); return; }
+  if (!sb) sb = supabase.createClient(SB_URL, SB_KEY);
+  if (channel){ try { sb.removeChannel(channel); } catch(e){} channel = null; }
+  const room = currentRoom;
+  channel = sb.channel("room-" + room + "-" + Date.now())
+    .on("postgres_changes",
+      { event: "INSERT", schema: "public", table: "messages", filter: "room=eq." + room },
+      payload => {
+        if (!payload || !payload.new) return;
+        const msg = rowToMsg(payload.new);
+        addMessage(msg);
+        saveMessage(room, msg);
+      })
+    .subscribe(status => {
+      if (status === "SUBSCRIBED"){
+        setStatus("on");
+        if (hasEntered) renderHistory();
+      } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED"){
+        setStatus("off");
+      }
+    });
 }
 
 async function renderHistory(){
@@ -393,25 +393,27 @@ async function renderHistory(){
 
 function switchRoom(room){
   room = (room || "").trim() || "public";
-  if (client && client.connected && currentRoom) client.unsubscribe(topic(currentRoom));
   currentRoom = room;
   session.room = room;
   writeJSON(LS_SESSION, session);
   $("roomLabel").textContent = "房间：" + room;
   renderHistory();
-  if (client && client.connected) client.subscribe(topic(room), { qos: 0 });
+  if (hasEntered) connect();
   closeDrawer();
 }
 
 async function send(text){
   if (!text.trim()) return;
-  const id = Math.random().toString(16).slice(2, 12) + Date.now().toString(16);
-  const payload = { id, account: session.account, nick: session.nick, avatar: session.avatar, room: currentRoom, type: "text", text: text.trim(), ts: Date.now() };
-  addMessage(payload);
-  saveMessage(currentRoom, payload);
-  try { await dbSave(payload); }
+  const room = currentRoom;
+  const payload = { id: "", account: session.account, nick: session.nick, avatar: session.avatar, room, type: "text", text: text.trim(), ts: Date.now() };
+  let dbId = null;
+  try { dbId = await dbSave(payload); }
   catch(e){ addSys("这条消息没能存到云端，重新联网后可能丢失"); }
-  if (client && client.connected) client.publish(topic(currentRoom), JSON.stringify(payload), { qos: 0 });
+  payload.id = dbId ? "db-" + dbId : Math.random().toString(16).slice(2, 12) + Date.now().toString(16);
+  if (room === currentRoom){
+    addMessage(payload);
+  }
+  saveMessage(room, payload);
 }
 
 function compressImageFile(file){
@@ -442,13 +444,16 @@ function compressImageFile(file){
 }
 
 async function sendImage(dataUrl){
-  const id = Math.random().toString(16).slice(2, 12) + Date.now().toString(16);
-  const payload = { id, account: session.account, nick: session.nick, avatar: session.avatar, room: currentRoom, type: "image", image: dataUrl, text: "", ts: Date.now() };
-  addMessage(payload);
-  saveMessage(currentRoom, payload);
-  try { await dbSave(payload); }
+  const room = currentRoom;
+  const payload = { id: "", account: session.account, nick: session.nick, avatar: session.avatar, room, type: "image", image: dataUrl, text: "", ts: Date.now() };
+  let dbId = null;
+  try { dbId = await dbSave(payload); }
   catch(e){ addSys("这张照片没能存到云端，别人重开可能看不到"); }
-  if (client && client.connected) client.publish(topic(currentRoom), JSON.stringify(payload), { qos: 0 });
+  payload.id = dbId ? "db-" + dbId : Math.random().toString(16).slice(2, 12) + Date.now().toString(16);
+  if (room === currentRoom){
+    addMessage(payload);
+  }
+  saveMessage(room, payload);
 }
 
 function enterMain(){
@@ -508,7 +513,6 @@ function doLogin(){
 
 function refreshAll(){
   addSys("正在刷新重连…");
-  if (client){ try { client.end(); } catch(e){} }
   renderHistory();
   connect();
 }
@@ -619,7 +623,6 @@ $("avatarInput").addEventListener("change", async e => {
   }
 });
 $("logoutBtn").onclick = () => {
-  if (client){ try { client.end(); } catch(e){} }
   session = null;
   localStorage.removeItem(LS_SESSION);
   $("mainWrap").style.display = "none";
