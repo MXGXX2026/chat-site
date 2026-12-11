@@ -235,6 +235,7 @@ let session = null;
 let currentRoom = "public";
 const renderedIds = new Set();
 let hasEntered = false;
+let renderSeq = 0;
 
 function readJSON(key, fallback){
   try { return JSON.parse(localStorage.getItem(key)) || fallback; }
@@ -380,12 +381,15 @@ function connect(){
 }
 
 async function renderHistory(){
-  messages.innerHTML = "";
-  renderedIds.clear();
+  const seq = ++renderSeq;
+  const room = currentRoom;
   let list = [];
   let cloudOk = true;
-  try { list = await dbLoad(currentRoom); }
-  catch(e){ cloudOk = false; list = loadHistory(currentRoom); }
+  try { list = await dbLoad(room); }
+  catch(e){ cloudOk = false; list = loadHistory(room); }
+  if (seq !== renderSeq || room !== currentRoom) return;
+  messages.innerHTML = "";
+  renderedIds.clear();
   if (!cloudOk) addSys("云端历史暂时拉不到，先显示本机缓存");
   if (!list.length){ addSys("暂无历史消息，来发第一条吧"); return; }
   list.forEach(addMessage);
