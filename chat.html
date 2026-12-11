@@ -215,7 +215,6 @@ button.block{width:100%;padding:13px;font-size:15px}
   </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script>
 const SB_URL = "https://adgoqwlvvavtdnezzwpy.supabase.co";
 const SB_KEY = "sb_publishable_pqlbcR7Gq-Mxlg3wd7MZFg_ycfBQMAX";
@@ -229,8 +228,9 @@ const MAX_IMG_BYTES = 220 * 1024;
 
 const $ = id => document.getElementById(id);
 const messages = $("messages");
-let sb = null;
-let channel = null;
+let pollTimer = null;
+let lastId = 0;
+
 let session = null;
 let currentRoom = "public";
 const renderedIds = new Set();
@@ -267,6 +267,7 @@ function rowToMsg(row){
   const isImg = row.kind === "image";
   return {
     id: "db-" + row.id,
+    rawId: Number(row.id) || 0,
     account: row.uid || "",
     nick: row.name || "匿名",
     avatar: row.avatar || "",
@@ -279,10 +280,11 @@ function rowToMsg(row){
 
 async function dbLoad(room){
   const url = SB_URL + "/rest/v1/messages?room=eq." + encodeURIComponent(room) +
-    "&select=id,uid,name,avatar,kind,body,ts&order=ts.asc&limit=" + DB_LIMIT;
+    "&select=id,uid,name,avatar,kind,body,ts&order=id.desc&limit=" + DB_LIMIT;
   const r = await fetch(url, { headers: SB_HEAD });
   if (!r.ok) throw new Error("db " + r.status);
   const rows = await r.json();
+  rows.reverse();
   return rows.map(rowToMsg);
 }
 
@@ -357,32 +359,46 @@ function setStatus(state){
 
 function connect(){
   setStatus("");
-  if (typeof supabase === "undefined"){ addSys("聊天组件加载失败，请刷新"); setStatus("off"); return; }
-  if (!sb) sb = supabase.createClient(SB_URL, SB_KEY);
-  if (channel){ try { sb.removeChannel(channel); } catch(e){} channel = null; }
+  startPolling();
+}
+
+function stopPolling(){
+  if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
+}
+
+function startPolling(){
+  stopPolling();
+  pollOnce();
+  pollTimer = setInterval(pollOnce, 2500);
+}
+
+async function pollOnce(){
   const room = currentRoom;
-  channel = sb.channel("room-" + room + "-" + Date.now())
-    .on("postgres_changes",
-      { event: "INSERT", schema: "public", table: "messages", filter: "room=eq." + room },
-      payload => {
-        if (!payload || !payload.new) return;
-        const msg = rowToMsg(payload.new);
-        addMessage(msg);
-        saveMessage(room, msg);
-      })
-    .subscribe(status => {
-      if (status === "SUBSCRIBED"){
-        setStatus("on");
-        if (hasEntered) renderHistory();
-      } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED"){
-        setStatus("off");
-      }
+  const since = lastId;
+  let url = SB_URL + "/rest/v1/messages?room=eq." + encodeURIComponent(room) +
+    "&select=id,uid,name,avatar,kind,body,ts&order=id.asc&limit=40";
+  if (since > 0) url += "&id=gt." + since;
+  try {
+    const r = await fetch(url, { headers: SB_HEAD });
+    if (!r.ok) throw new Error("db " + r.status);
+    const rows = await r.json();
+    if (room !== currentRoom) return;
+    setStatus("on");
+    rows.forEach(row => {
+      if (row.id > lastId) lastId = row.id;
+      const msg = rowToMsg(row);
+      addMessage(msg);
+      saveMessage(room, msg);
     });
+  } catch(e){
+    setStatus("off");
+  }
 }
 
 async function renderHistory(){
   const seq = ++renderSeq;
   const room = currentRoom;
+  lastId = 0;
   let list = [];
   let cloudOk = true;
   try { list = await dbLoad(room); }
@@ -393,11 +409,14 @@ async function renderHistory(){
   if (!cloudOk) addSys("云端历史暂时拉不到，先显示本机缓存");
   if (!list.length){ addSys("暂无历史消息，来发第一条吧"); return; }
   list.forEach(addMessage);
+  const maxId = list.reduce((m, x) => Math.max(m, x.rawId || 0), 0);
+  if (maxId > lastId) lastId = maxId;
 }
 
 function switchRoom(room){
   room = (room || "").trim() || "public";
   currentRoom = room;
+  lastId = 0;
   session.room = room;
   writeJSON(LS_SESSION, session);
   $("roomLabel").textContent = "房间：" + room;
